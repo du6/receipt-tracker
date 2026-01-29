@@ -6,6 +6,7 @@ struct ReceiptTrackerApp: App {
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
             ExpenseItem.self,
+            LineItem.self,
         ])
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 

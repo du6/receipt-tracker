@@ -25,7 +25,6 @@ struct ScannerView: UIViewControllerRepresentable {
         }
         
         func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
-            // Process the first page of the scan
             guard scan.pageCount > 0 else {
                 controller.dismiss(animated: true)
                 return
@@ -47,24 +46,23 @@ struct ScannerView: UIViewControllerRepresentable {
         private func processImage(_ image: UIImage) {
             guard let cgImage = image.cgImage else { return }
             
+            // We need to set recognitionLevel to .accurate for receipt data
             let request = VNRecognizeTextRequest { [weak self] request, error in
                 guard let observations = request.results as? [VNRecognizedTextObservation], error == nil else {
                     self?.completion(.failure(error ?? NSError(domain: "OCR", code: -1, userInfo: nil)))
                     return
                 }
                 
-                let recognizedText = observations.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-                
-                // Simple Heuristic Extraction (Very basic - in a real app, use an LLM or stricter Regex)
-                let extractedAmount = self?.extractAmount(from: recognizedText) ?? 0.0
-                let extractedVendor = self?.extractVendor(from: recognizedText) ?? "Unknown Vendor"
+                // Process the full text to find items
+                let (vendor, total, items) = self?.parseReceipt(observations) ?? ("Unknown", 0.0, [])
                 
                 let newItem = ExpenseItem(
-                    vendor: extractedVendor,
-                    amount: extractedAmount,
+                    vendor: vendor,
+                    amount: total,
                     date: Date(),
-                    category: "Uncategorized", // Logic to categorize would go here
-                    receiptImageData: image.jpegData(compressionQuality: 0.8)
+                    category: "Uncategorized",
+                    receiptImageData: image.jpegData(compressionQuality: 0.8),
+                    items: items
                 )
                 
                 DispatchQueue.main.async {
@@ -73,6 +71,8 @@ struct ScannerView: UIViewControllerRepresentable {
             }
             
             request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             
             DispatchQueue.global(qos: .userInitiated).async {
@@ -80,10 +80,74 @@ struct ScannerView: UIViewControllerRepresentable {
             }
         }
         
-        // Basic Regex helper to find the largest dollar amount
-        private func extractAmount(from text: String) -> Double {
-            // Looks for $XX.XX or XX.XX
-            let pattern = "\\$?\\d+\\.\\d{2}"
+        private func parseReceipt(_ observations: [VNRecognizedTextObservation]) -> (String, Double, [LineItem]) {
+            // Get all text strings
+            let fullText = observations.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            let lines = fullText.components(separatedBy: "\n")
+            
+            var vendor: String = "Unknown"
+            var items: [LineItem] = []
+            var potentialTotals: [Double] = []
+            
+            // Regex to find "Item Name ... Price"
+            // Looks for: text, maybe spaces, maybe $, then digits.digits
+            let lineItemPattern = #"^(.+?)\s+\$?\s*(\d+\.\d{2})$"#
+            
+            // Regex to check if a line is likely the vendor (heuristics: no numbers, shortish, top of file)
+            // For now, we just take the first non-empty line as Vendor
+            if let firstLine = lines.first(where: { !$0.isEmpty }) {
+                vendor = firstLine
+            }
+            
+            for line in lines {
+                // Check if it's a line item
+                if let (name, price) = extractLineItem(from: line, pattern: lineItemPattern) {
+                    // Filter out likely non-items based on keywords
+                    let lowerName = name.lowercased()
+                    if isSummaryLine(lowerName) {
+                        potentialTotals.append(price)
+                    } else {
+                        items.append(LineItem(name: name, price: price))
+                    }
+                }
+            }
+            
+            // If we found items, the total is likely the max of the "summary" prices, or the sum of items
+            // Fallback: just find the max number in the whole text like before
+            let maxPrice = potentialTotals.max() ?? items.map { $0.price }.reduce(0, +)
+            
+            // Double check: scan the whole text for the largest number again, just in case OCR missed the structure but got the number
+            let fallbackTotal = extractMaxAmount(from: fullText)
+            let finalTotal = max(maxPrice, fallbackTotal)
+            
+            return (vendor, finalTotal, items)
+        }
+        
+        private func isSummaryLine(_ text: String) -> Bool {
+            let keywords = ["total", "subtotal", "tax", "balance", "amount", "change", "cash", "credit", "visa", "debit"]
+            return keywords.contains { text.contains($0) }
+        }
+        
+        private func extractLineItem(from line: String, pattern: String) -> (String, Double)? {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            let nsString = line as NSString
+            let results = regex.matches(in: line, range: NSRange(location: 0, length: nsString.length))
+            
+            guard let result = results.first, result.numberOfRanges == 3 else { return nil }
+            
+            let nameRange = result.range(at: 1)
+            let priceRange = result.range(at: 2)
+            
+            let name = nsString.substring(with: nameRange).trimmingCharacters(in: .whitespacesAndNewlines)
+            let priceString = nsString.substring(with: priceRange)
+            
+            guard let price = Double(priceString) else { return nil }
+            
+            return (name, price)
+        }
+        
+        private func extractMaxAmount(from text: String) -> Double {
+            let pattern = #"\$?\d+\.\d{2}"#
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return 0.0 }
             
             let nsString = text as NSString
@@ -94,14 +158,7 @@ struct ScannerView: UIViewControllerRepresentable {
                 return Double(stringVal) ?? 0.0
             }
             
-            // Assumption: The Total is usually the largest number on the receipt
             return amounts.max() ?? 0.0
-        }
-        
-        private func extractVendor(from text: String) -> String {
-            // Assumption: Vendor is usually the first line of text
-            let lines = text.split(separator: "\n")
-            return lines.first.map(String.init) ?? "Unknown"
         }
     }
 }
